@@ -17,8 +17,9 @@ enum class SessionEnd {
  *
  * - Active time only accrues inside the active window (or during a streak), so waiting for
  *   the ready tap before the window opens does not use up the 45 minute budget.
- * - A COUNTING/PAUSED streak may run past a limit by at most [streakGraceMs] (a streak lasts
- *   at most target + pause budget, about 11 minutes); the hard cap is absolute beyond that.
+ * - A COUNTING/PAUSED streak may run past a limit by at most [streakGraceMs]. A streak lasts
+ *   at most target + pause budget (10 + 3 minutes); the default grace of 14 minutes adds a
+ *   1 minute margin. The hard cap is absolute beyond that.
  * - Once the session has spent time inside the window, leaving it ends the session at once
  *   instead of waiting hours for the next night's window.
  */
@@ -48,6 +49,7 @@ class SessionBudget(
     }
 
     companion object {
-        const val STREAK_GRACE_MS = 11 * 60 * 1000L
+        /** 10 min target + 3 min pause budget + 1 min margin. */
+        const val STREAK_GRACE_MS = 14 * 60 * 1000L
     }
 }

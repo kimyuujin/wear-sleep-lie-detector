@@ -33,24 +33,39 @@ data class DetectorConfig(
     /**
      * Axis whose gravity component must stay small. Wear OS wrist frame: X runs along the
      * forearm (3 o'clock -> hand), Y along the strap (12-6), Z out of the screen.
-     * Forearm axis X: arm hanging while standing gives |X| ~ 9.8 (upright); lying down keeps
-     * the forearm horizontal so |X| stays small regardless of wrist rotation.
+     * Forearm axis X: arm hanging while standing gives a large |X| (upright); lying down keeps
+     * the forearm roughly horizontal so |X| stays smaller regardless of wrist rotation.
      */
     val postureAxis: PostureAxis = PostureAxis.X,
-    /** |gravity on postureAxis| below this value (m/s^2) counts as horizontal. */
-    val postureAxisMaxGravity: Float = 5.0f,
-    /** Motion level (combined per-axis accelerometer std dev, m/s^2) below this counts as still. */
-    val motionThreshold: Float = 0.25f,
+    /**
+     * |gravity on postureAxis| below this value (m/s^2) counts as horizontal.
+     *
+     * Calibrated on a Galaxy Watch (2026-12-01): standing with the arm hanging measured
+     * |X| = 8.5, lying on the back 0.4, on the left side 0.5 and on the right side 4.2 / 6.3
+     * (the forearm tilts when the wrist rests on the body). 7.5 separates 6.3 from 8.5.
+     */
+    val postureAxisMaxGravity: Float = 7.5f,
+    /**
+     * Motion level (combined per-axis accelerometer std dev, m/s^2) below this counts as still.
+     * 0.40 tolerates breathing and micro-twitches; typing, scrolling and walking stay above it.
+     */
+    val motionThreshold: Float = 0.40f,
     /** Length of the sliding accelerometer window used for the motion level. */
     val motionWindowMillis: Long = 4_000L,
-    /** Minimum samples inside the window before a motion level is reported. */
-    val minMotionSamples: Int = 8,
+    /**
+     * Minimum samples inside the window before a motion level is reported. 4 samples in the
+     * 4 s window still work at ~1 Hz, the rate Wear OS may throttle to while the screen is off.
+     */
+    val minMotionSamples: Int = 4,
     /** Interruptions shorter than this are a "short toss": count is only paused. */
-    val shortMotionGraceSeconds: Int = 20,
+    val shortMotionGraceSeconds: Int = 30,
     /** A continuous interruption (motion, upright or sensor gap) of this length resets the count. */
-    val resetAfterInterruptionSeconds: Int = 30,
-    /** Total interruption time allowed within one streak; exceeding it resets the count. */
-    val pauseBudgetSeconds: Int = 60,
+    val resetAfterInterruptionSeconds: Int = 60,
+    /**
+     * Total interruption time allowed within one streak; exceeding it resets the count.
+     * Paused time is never credited, so the full target must still be spent lying still.
+     */
+    val pauseBudgetSeconds: Int = 180,
     /**
      * Largest gap between two evaluations that is credited as held time. Gaps of
      * [shortMotionGraceSeconds] or more are treated as an interruption, gaps of

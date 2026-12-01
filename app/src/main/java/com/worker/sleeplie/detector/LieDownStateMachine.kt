@@ -66,7 +66,8 @@ data class DetectorUpdate(val snapshot: DetectorSnapshot, val reward: RewardEven
  * - A gap between evaluations of [DetectorConfig.shortMotionGraceSeconds] or more is an
  *   interruption; a gap of [DetectorConfig.resetAfterInterruptionSeconds] or more resets.
  * - Total interruption time in one streak above [DetectorConfig.pauseBudgetSeconds] resets,
- *   so repeated 29 s movements with single still samples cannot keep a streak alive.
+ *   so repeated just-under-reset movements with single still samples cannot keep a streak
+ *   alive (with the defaults: 59 s pauses exhaust the 180 s budget on the fourth one).
  * - Taking the watch off resets immediately.
  */
 class LieDownStateMachine(

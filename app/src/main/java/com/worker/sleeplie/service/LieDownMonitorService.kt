@@ -371,7 +371,7 @@ class LieDownMonitorService : Service(), SensorEventListener {
         val lastSample = gravityTracker.lastSampleMs ?: sessionStartMs
         if (now - lastSample >= STALL_MS) {
             // Both motion sensors silent: anchor the interruption at the last real sample so the
-            // 30 s reset is not pushed back by watchdog evaluations at "now".
+            // 60 s reset is not pushed back by watchdog evaluations at "now".
             onSilence(gen, now, lastSample)
         } else if (now - lastEvalMs >= STALL_MS) {
             evaluate(gen, now)
@@ -599,7 +599,8 @@ class LieDownMonitorService : Service(), SensorEventListener {
         private const val END_NOTIFICATION_ID = 43
         private val TICK_TOKEN = Any()
         private const val TICK_MS = 1_000L
-        private const val STALL_MS = 3_000L
+        /** Sensor silence before the watchdog steps in; tolerates ~1 Hz screen-off batching. */
+        private const val STALL_MS = 5_000L
         private const val LPF = 0.8f
         private const val PUBLISH_INTERVAL_MS = 1_000L
         private const val NOTIFY_MIN_INTERVAL_MS = 5_000L

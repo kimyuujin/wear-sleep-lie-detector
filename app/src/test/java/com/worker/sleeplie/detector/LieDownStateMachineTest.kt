@@ -1,5 +1,6 @@
 package com.worker.sleeplie.detector
 
+import com.worker.sleeplie.service.SessionBudget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -90,23 +91,52 @@ class LieDownStateMachineTest {
     }
 
     @Test
-    fun `pause longer than grace warns but is still recoverable before thirty seconds`() {
+    fun `defaults match the calibrated real-device tuning`() {
+        val c = DetectorConfig()
+        assertEquals(600, DetectorConfig.DEFAULT_TARGET_SECONDS)
+        assertEquals(600, c.targetHoldSeconds)
+        assertEquals(600, DetectorConfig.forSettings(false, true, false).targetHoldSeconds)
+        assertEquals(7.5f, c.postureAxisMaxGravity, 0f)
+        assertEquals(0.40f, c.motionThreshold, 0f)
+        assertEquals(4, c.minMotionSamples)
+        assertEquals(30, c.shortMotionGraceSeconds)
+        assertEquals(60, c.resetAfterInterruptionSeconds)
+        assertEquals(180, c.pauseBudgetSeconds)
+    }
+
+    @Test
+    fun `toss up to the thirty second grace pauses without a reset warning`() {
         val sim = Sim(armed(), bedtime)
         sim.run(100, PostureClass.LYING_STILL)
-        sim.run(25, PostureClass.UPRIGHT)
+        // 30 samples: the first one starts the pause, so 29 s have passed at the last one.
+        sim.run(30, PostureClass.MOVING)
+        assertEquals(Phase.PAUSED, sim.snap.phase)
+        assertEquals(29_000L, sim.snap.interruptionMillis)
+        assertFalse(sim.snap.resetWarning)
+        sim.run(1, PostureClass.MOVING)
+        assertTrue("30 s reaches the grace", sim.snap.resetWarning)
+    }
+
+    @Test
+    fun `pause longer than grace warns but is still recoverable before sixty seconds`() {
+        val sim = Sim(armed(), bedtime)
+        sim.run(100, PostureClass.LYING_STILL)
+        sim.run(45, PostureClass.UPRIGHT)
         assertEquals(Phase.PAUSED, sim.snap.phase)
         assertTrue(sim.snap.resetWarning)
         sim.run(1, PostureClass.LYING_STILL)
         assertEquals(Phase.COUNTING, sim.snap.phase)
         assertEquals(99, sim.snap.elapsedSeconds)
+        assertFalse(sim.snap.resetWarning)
     }
 
     @Test
-    fun `sustained movement of thirty seconds resets the count`() {
+    fun `sustained movement of sixty seconds resets the count`() {
         val sim = Sim(armed(), bedtime)
         sim.run(300, PostureClass.LYING_STILL)
-        sim.run(30, PostureClass.MOVING)
+        sim.run(60, PostureClass.MOVING)
         assertEquals(Phase.PAUSED, sim.snap.phase)
+        assertEquals(299, sim.snap.elapsedSeconds)
         sim.run(1, PostureClass.MOVING)
         assertEquals(Phase.WAITING_POSTURE, sim.snap.phase)
         assertEquals(0, sim.snap.elapsedSeconds)
@@ -119,7 +149,7 @@ class LieDownStateMachineTest {
     fun `sustained upright posture resets the count`() {
         val sim = Sim(armed(), bedtime)
         sim.run(300, PostureClass.LYING_STILL)
-        sim.run(31, PostureClass.UPRIGHT)
+        sim.run(61, PostureClass.UPRIGHT)
         assertEquals(Phase.WAITING_POSTURE, sim.snap.phase)
         assertEquals(0, sim.snap.elapsedSeconds)
     }
@@ -301,8 +331,66 @@ class LieDownStateMachineTest {
         assertEquals(PostureClass.LYING_STILL, classify(0f, 9.8f, 0f))
         // Lying on the back, palm down.
         assertEquals(PostureClass.LYING_STILL, classify(0.5f, 1.2f, 9.7f))
-        // Forearm tilted past ~30 degrees.
-        assertEquals(PostureClass.UPRIGHT, classify(5.0f, 0f, 8.4f))
+        // Forearm raised steeply (~55 degrees): |X| = 8.0 is above the 7.5 threshold.
+        assertEquals(PostureClass.UPRIGHT, classify(8.0f, 0f, 5.6f))
+    }
+
+    // ---- real Galaxy Watch readings (2026-12-01) ------------------------------------------
+
+    private val measuredStandingArmDown = floatArrayOf(-8.5f, -4.5f, 1.7f)
+    private val measuredBack = floatArrayOf(0.4f, -3.8f, 9.0f)
+    private val measuredLeftSide = floatArrayOf(-0.5f, 1.5f, -9.7f)
+    private val measuredRightSide1 = floatArrayOf(-4.2f, 1.5f, 8.7f)
+    private val measuredRightSide2 = floatArrayOf(-6.3f, 5.3f, 5.3f)
+
+    @Test
+    fun `measured right side lying at X 6_3 is horizontal while standing at X 8_5 is upright`() {
+        val detector = LieDownDetector(DetectorConfig())
+        fun classify(g: FloatArray) = detector.classify(true, detector.axisGravity(g), 0.05f)
+
+        assertEquals(8.5f, detector.axisGravity(measuredStandingArmDown), 1e-6f)
+        assertEquals(6.3f, detector.axisGravity(measuredRightSide2), 1e-6f)
+
+        assertEquals(PostureClass.UPRIGHT, classify(measuredStandingArmDown))
+        assertEquals(PostureClass.LYING_STILL, classify(measuredBack))
+        assertEquals(PostureClass.LYING_STILL, classify(measuredLeftSide))
+        assertEquals(PostureClass.LYING_STILL, classify(measuredRightSide1))
+        assertEquals(PostureClass.LYING_STILL, classify(measuredRightSide2))
+    }
+
+    @Test
+    fun `old 5_0 posture threshold misread the measured right side as upright`() {
+        val old = LieDownDetector(DetectorConfig(postureAxisMaxGravity = 5.0f))
+        assertEquals(
+            PostureClass.UPRIGHT,
+            old.classify(true, old.axisGravity(measuredRightSide2), 0.05f),
+        )
+    }
+
+    @Test
+    fun `motion threshold of 0_40 separates still from moving`() {
+        val detector = LieDownDetector(DetectorConfig())
+        assertEquals(PostureClass.LYING_STILL, detector.classify(true, 6.3f, 0.30f))
+        assertEquals(PostureClass.LYING_STILL, detector.classify(true, 6.3f, 0.39f))
+        assertEquals(PostureClass.MOVING, detector.classify(true, 6.3f, 0.40f))
+        assertEquals(PostureClass.MOVING, detector.classify(true, 6.3f, 0.60f))
+    }
+
+    @Test
+    fun `lying still on the measured right side earns the reward through the pipeline`() {
+        val breathing = { i: Int -> floatArrayOf(0f, (0.02 * sin(i * 0.25)).toFloat(), (0.03 * sin(i * 0.25)).toFloat()) }
+        val (rewards, postures) = runPipeline(11 * 60, measuredRightSide2, breathing)
+        assertEquals(1, rewards.size)
+        assertEquals(null, postures[PostureClass.UPRIGHT])
+    }
+
+    @Test
+    fun `standing still with the arm down never counts through the pipeline`() {
+        val still = { _: Int -> floatArrayOf(0f, 0f, 0f) }
+        val (rewards, postures) = runPipeline(15 * 60, measuredStandingArmDown, still)
+        assertTrue(rewards.isEmpty())
+        assertEquals(null, postures[PostureClass.LYING_STILL])
+        assertTrue((postures[PostureClass.UPRIGHT] ?: 0) > 0)
     }
 
     @Test
@@ -321,25 +409,26 @@ class LieDownStateMachineTest {
     // ---- interruption boundaries ---------------------------------------------------------
 
     @Test
-    fun `interruption of 29999 ms then still resumes with progress kept`() {
+    fun `interruption of 59999 ms then still resumes with progress kept`() {
         val sim = Sim(armed(), bedtime).run(100, PostureClass.LYING_STILL)
-        sim.interruptThenStill(29_999)
+        sim.interruptThenStill(59_999)
         assertEquals(Phase.COUNTING, sim.snap.phase)
         assertEquals(99, sim.snap.elapsedSeconds)
+        assertEquals(59_999L, sim.snap.pausedTotalMillis)
     }
 
     @Test
-    fun `interruption of exactly 30000 ms then still resets`() {
+    fun `interruption of exactly 60000 ms then still resets`() {
         val sim = Sim(armed(), bedtime).run(100, PostureClass.LYING_STILL)
-        sim.interruptThenStill(30_000)
+        sim.interruptThenStill(60_000)
         assertEquals("a fresh streak starts on the still sample", Phase.COUNTING, sim.snap.phase)
         assertEquals(0, sim.snap.elapsedSeconds)
     }
 
     @Test
-    fun `interruption of 30001 ms then still resets`() {
+    fun `interruption of 60001 ms then still resets`() {
         val sim = Sim(armed(), bedtime).run(100, PostureClass.LYING_STILL)
-        sim.interruptThenStill(30_001)
+        sim.interruptThenStill(60_001)
         assertEquals(0, sim.snap.elapsedSeconds)
         assertEquals(0L, sim.snap.pausedTotalMillis)
     }
@@ -355,10 +444,10 @@ class LieDownStateMachineTest {
     @Test
     fun `sensor gap longer than grace is an uncredited interruption`() {
         val sim = Sim(armed(), bedtime).run(100, PostureClass.LYING_STILL)
-        sim.at(25_000, PostureClass.LYING_STILL)
+        sim.at(35_000, PostureClass.LYING_STILL)
         assertEquals(Phase.COUNTING, sim.snap.phase)
         assertEquals("gap time is not credited", 99, sim.snap.elapsedSeconds)
-        assertEquals(25_000L, sim.snap.pausedTotalMillis)
+        assertEquals(35_000L, sim.snap.pausedTotalMillis)
 
         // Short gaps below grace are credited up to maxSampleGapMillis.
         sim.at(4_000, PostureClass.LYING_STILL)
@@ -366,19 +455,82 @@ class LieDownStateMachineTest {
     }
 
     @Test
-    fun `repeated 29 second movements exhaust the pause budget and reset`() {
+    fun `sensor gap just under sixty seconds pauses without a reset`() {
         val sim = Sim(armed(), bedtime).run(100, PostureClass.LYING_STILL)
-        sim.interruptThenStill(29_000)
-        sim.interruptThenStill(29_000)
+        sim.at(59_000, PostureClass.LYING_STILL)
         assertEquals(Phase.COUNTING, sim.snap.phase)
         assertEquals(99, sim.snap.elapsedSeconds)
-        assertEquals(58_000L, sim.snap.pausedTotalMillis)
+        assertEquals(59_000L, sim.snap.pausedTotalMillis)
+    }
 
-        sim.interruptThenStill(29_000)
-        assertEquals("third pause pushes the total past 60 s", 0, sim.snap.elapsedSeconds)
+    @Test
+    fun `tossing and turning within the 180 s pause budget still earns the reward`() {
+        val sim = Sim(armed(), bedtime)
+        sim.run(121, PostureClass.LYING_STILL) // first sample starts the streak: 120 s held
+        assertEquals(120, sim.snap.elapsedSeconds)
 
-        // Keep the 29 s / 1 sample pattern going for an hour: never rewarded.
-        repeat(120) { sim.interruptThenStill(29_000) }
+        // Roll onto the side: 40 s is past the 30 s grace (warning) but under the 60 s reset.
+        sim.interruptThenStill(40_000)
+        assertEquals(Phase.COUNTING, sim.snap.phase)
+        assertEquals("paused time is not credited", 120, sim.snap.elapsedSeconds)
+
+        sim.run(120, PostureClass.LYING_STILL)
+        assertEquals(240, sim.snap.elapsedSeconds)
+        sim.interruptThenStill(50_000)
+        sim.run(120, PostureClass.LYING_STILL)
+        assertEquals(360, sim.snap.elapsedSeconds)
+        sim.interruptThenStill(45_000)
+        assertEquals(135_000L, sim.snap.pausedTotalMillis)
+
+        sim.run(239, PostureClass.LYING_STILL)
+        assertEquals(599, sim.snap.elapsedSeconds)
+        assertTrue("the full 600 s of stillness is still required", sim.rewards.isEmpty())
+
+        sim.run(1, PostureClass.LYING_STILL)
+        assertEquals(1, sim.rewards.size)
+        assertEquals(Phase.ACHIEVED, sim.snap.phase)
+        assertEquals(135_000L, sim.snap.pausedTotalMillis)
+        // 600 s held + 135 s paused + the starting sample: well inside the session's streak grace.
+        assertEquals(736_000L, sim.nowMs)
+        assertTrue(sim.nowMs <= SessionBudget.STREAK_GRACE_MS)
+    }
+
+    @Test
+    fun `tossing past the 180 s pause budget resets the streak`() {
+        val sim = Sim(armed(), bedtime).run(201, PostureClass.LYING_STILL)
+        repeat(3) {
+            sim.interruptThenStill(50_000)
+            sim.run(10, PostureClass.LYING_STILL)
+        }
+        assertEquals(Phase.COUNTING, sim.snap.phase)
+        assertEquals(230, sim.snap.elapsedSeconds)
+        assertEquals(150_000L, sim.snap.pausedTotalMillis)
+
+        // A fourth 50 s toss crosses 180 s after 31 s: the streak resets, the still sample restarts.
+        sim.interruptThenStill(50_000)
+        assertEquals(Phase.COUNTING, sim.snap.phase)
+        assertEquals(0, sim.snap.elapsedSeconds)
+        assertEquals(0L, sim.snap.pausedTotalMillis)
+
+        sim.run(500, PostureClass.LYING_STILL)
+        assertTrue("old progress must not carry over", sim.rewards.isEmpty())
+    }
+
+    @Test
+    fun `repeated 59 second movements exhaust the pause budget and reset`() {
+        val sim = Sim(armed(), bedtime).run(100, PostureClass.LYING_STILL)
+        sim.interruptThenStill(59_000)
+        sim.interruptThenStill(59_000)
+        sim.interruptThenStill(59_000)
+        assertEquals(Phase.COUNTING, sim.snap.phase)
+        assertEquals(99, sim.snap.elapsedSeconds)
+        assertEquals(177_000L, sim.snap.pausedTotalMillis)
+
+        sim.interruptThenStill(59_000)
+        assertEquals("fourth pause pushes the total past 180 s", 0, sim.snap.elapsedSeconds)
+
+        // Keep the 59 s / 1 sample pattern going for an hour: never rewarded.
+        repeat(60) { sim.interruptThenStill(59_000) }
         assertTrue(sim.rewards.isEmpty())
     }
 }

@@ -3,6 +3,7 @@ package com.worker.sleeplie.ui
 import com.worker.sleeplie.data.RewardCommit
 import com.worker.sleeplie.detector.DetectorSnapshot
 import com.worker.sleeplie.detector.Phase
+import com.worker.sleeplie.detector.PostureClass
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -61,6 +62,19 @@ object StatusText {
         Phase.PAUSED -> "일시정지"
         Phase.ACHIEVED -> if (snapshot.testMode) TEST_SUCCESS else "오늘 성공!"
         else -> phaseLabel(snapshot.phase)
+    }
+
+    /**
+     * Short posture label for the debug area, so the wearer sees why counting is running,
+     * paused or waiting. null means no evaluation yet.
+     */
+    fun postureLabel(posture: PostureClass?): String = when (posture) {
+        null -> "-"
+        PostureClass.LYING_STILL -> "누움"
+        PostureClass.MOVING -> "움직임"
+        PostureClass.UPRIGHT -> "수직"
+        PostureClass.OFF_BODY -> "미착용"
+        PostureClass.NO_DATA -> "대기"
     }
 
     private fun phaseLabel(phase: Phase): String = when (phase) {

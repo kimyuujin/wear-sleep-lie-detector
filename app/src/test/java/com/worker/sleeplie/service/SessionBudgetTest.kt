@@ -1,7 +1,9 @@
 package com.worker.sleeplie.service
 
+import com.worker.sleeplie.detector.DetectorConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionBudgetTest {
@@ -49,6 +51,26 @@ class SessionBudgetTest {
         val (end, endAt) = b.run(at, 60 * 60, inWindow = true, streak = true)
         assertEquals(SessionEnd.ACTIVE_LIMIT, end)
         assertEquals(45 * min + SessionBudget.STREAK_GRACE_MS, endAt)
+    }
+
+    @Test
+    fun `streak grace covers the 10 minute target plus the 3 minute pause budget`() {
+        assertEquals(14 * min, SessionBudget.STREAK_GRACE_MS)
+        val c = DetectorConfig()
+        val worstStreakMs = (c.targetHoldSeconds + c.pauseBudgetSeconds) * 1_000L
+        assertEquals(13 * min, worstStreakMs)
+        assertTrue(SessionBudget.STREAK_GRACE_MS >= worstStreakMs + min)
+    }
+
+    @Test
+    fun `worst case streak started just before the limit is not cut off`() {
+        val b = budget()
+        val (_, at) = b.run(0, 45 * 60 - 1, inWindow = true)
+        // 600 s held + 180 s paused, all spent in a streak past the 45 minute limit.
+        val (end, at2) = b.run(at, 13 * 60, inWindow = true, streak = true)
+        assertNull(end)
+        // Streak over (achieved or reset): the limit applies again at once.
+        assertEquals(SessionEnd.ACTIVE_LIMIT, b.tick(1_000, at2 + 1_000, inWindow = true, streak = false))
     }
 
     @Test

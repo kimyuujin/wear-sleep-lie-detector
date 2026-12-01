@@ -56,7 +56,8 @@ class GravityTracker(
         lastMs != null && nowMs - lastMs < staleMillis
 
     companion object {
-        const val DEFAULT_STALE_MS = 3_000L
+        /** Long enough for ~1 Hz screen-off batching; matches the service's stall threshold. */
+        const val DEFAULT_STALE_MS = 5_000L
         const val DEFAULT_ALPHA = 0.8f
     }
 }

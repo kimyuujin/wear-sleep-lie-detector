@@ -236,9 +236,13 @@ private fun SettingToggle(label: String, checked: Boolean, enabled: Boolean, onC
     )
 }
 
-/** Two lines: gravity on all three axes (posture uses |X|), then motion and wear state. */
+/**
+ * Three lines: gravity on all three axes (posture uses |X|), motion and wear state, then the
+ * posture class of the last evaluation (why counting is running, paused or waiting).
+ */
 private fun debugLine(state: MonitorUiState): String {
-    val d = state.debug ?: return "X - Y - Z -\n움직임 - · 착용 -"
+    val posture = "자세 " + StatusText.postureLabel(state.snapshot?.posture)
+    val d = state.debug ?: return "X - Y - Z -\n움직임 - · 착용 -\n$posture"
     fun f(v: Float?) = v?.let { "%.1f".format(it) } ?: "-"
     val m = d.motionLevel?.let { "%.2f".format(it) } ?: "-"
     val worn = when (d.wearMode) {
@@ -251,5 +255,5 @@ private fun debugLine(state: MonitorUiState): String {
         }
     }
     val g = if (d.hasGravitySensor) "" else "~"
-    return "${g}X ${f(d.gravityX)} Y ${f(d.gravityY)} Z ${f(d.gravityZ)}\n움직임 $m · 착용 $worn"
+    return "${g}X ${f(d.gravityX)} Y ${f(d.gravityY)} Z ${f(d.gravityZ)}\n움직임 $m · 착용 $worn\n$posture"
 }
