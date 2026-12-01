@@ -126,7 +126,7 @@ Java 17, AGP 8.7.3, Kotlin 2.0.21, Gradle 8.13, compileSdk/targetSdk 35, minSdk 
 
 ### GitHub Actions
 
-`.github/workflows/android.yml`이 push·PR마다 JDK 17로 `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug`를 돌린다. 결과 APK는 워크플로 실행 화면의 Artifacts에서 `app-debug`로 받을 수 있고, 테스트·lint 보고서는 `reports`로 올라간다(실패한 실행에서도 업로드). 받은 `app-debug.apk`는 아래 `adb install -r`로 바로 덮어 설치한다. `applicationId`가 `com.worker.sleeplie`로 그대로라 기존 설치·적립 장부가 유지된다. 단, 디버그 서명 키가 다르면(CI 러너의 디버그 키와 PC의 디버그 키는 서로 다름) `INSTALL_FAILED_UPDATE_INCOMPATIBLE`이 나므로, 그때는 같은 PC에서 빌드한 APK를 쓰거나 앱을 지우고 다시 설치한다(앱 데이터가 지워짐).
+`.github/workflows/android.yml`은 수동 실행(`workflow_dispatch`) 전용이며, GitHub Actions 탭 또는 `gh workflow run android.yml`로 실행하면 JDK 17로 `./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug`를 돌린다. 결과 APK는 워크플로 실행 화면의 Artifacts에서 `app-debug`로 받을 수 있고, 테스트·lint 보고서는 `reports`로 올라간다(실패한 실행에서도 업로드). 받은 `app-debug.apk`는 아래 `adb install -r`로 바로 덮어 설치한다. `applicationId`가 `com.worker.sleeplie`로 그대로라 기존 설치·적립 장부가 유지된다. 단, 디버그 서명 키가 다르면(CI 러너의 디버그 키와 PC의 디버그 키는 서로 다름) `INSTALL_FAILED_UPDATE_INCOMPATIBLE`이 나므로, 그때는 같은 PC에서 빌드한 APK를 쓰거나 앱을 지우고 다시 설치한다(앱 데이터가 지워짐).
 
 ## Galaxy Watch 무선 ADB 설치
 

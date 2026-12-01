@@ -490,8 +490,8 @@ class LieDownStateMachineTest {
         assertEquals(1, sim.rewards.size)
         assertEquals(Phase.ACHIEVED, sim.snap.phase)
         assertEquals(135_000L, sim.snap.pausedTotalMillis)
-        // 600 s held + 135 s paused + the starting sample: well inside the session's streak grace.
-        assertEquals(736_000L, sim.nowMs)
+        // 600 s held + 135 s paused + 1 s starting sample + 3 s entering PAUSED: well inside streak grace.
+        assertEquals(739_000L, sim.nowMs)
         assertTrue(sim.nowMs <= SessionBudget.STREAK_GRACE_MS)
     }
 
