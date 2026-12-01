@@ -258,10 +258,10 @@ class LieDownStateMachineTest {
     @Test
     fun `active window wraps midnight`() {
         val w = ActiveWindow.DEFAULT
-        assertTrue(w.contains(java.time.LocalTime.of(23, 30)))
+        assertTrue(w.contains(java.time.LocalTime.of(23, 0)))
         assertTrue(w.contains(java.time.LocalTime.of(0, 45)))
         assertFalse(w.contains(java.time.LocalTime.of(1, 30)))
-        assertFalse(w.contains(java.time.LocalTime.of(23, 29)))
+        assertFalse(w.contains(java.time.LocalTime.of(22, 59)))
     }
 
     // ---- full pipeline with synthetic sensor data ---------------------------------------

@@ -8,7 +8,7 @@ enum class PostureAxis { X, Y, Z }
 
 /**
  * Time-of-day window in which a new hold streak may start.
- * A window whose end is earlier than its start wraps past midnight (e.g. 23:30 ~ 01:30).
+ * A window whose end is earlier than its start wraps past midnight (e.g. 23:00 ~ 01:30).
  * A streak that already started inside the window may finish after the window ends.
  */
 data class ActiveWindow(val start: LocalTime, val end: LocalTime) {
@@ -20,7 +20,7 @@ data class ActiveWindow(val start: LocalTime, val end: LocalTime) {
         }
 
     companion object {
-        val DEFAULT = ActiveWindow(LocalTime.of(23, 30), LocalTime.of(1, 30))
+        val DEFAULT = ActiveWindow(LocalTime.of(23, 0), LocalTime.of(1, 30))
     }
 }
 

@@ -80,7 +80,7 @@ object StatusText {
     private fun phaseLabel(phase: Phase): String = when (phase) {
         Phase.IDLE -> "대기"
         Phase.WAITING_READY -> "잘 준비 완료를 눌러 주세요"
-        Phase.OUTSIDE_WINDOW -> "활성 시간 아님(23:30~01:30)"
+        Phase.OUTSIDE_WINDOW -> "활성 시간 아님(23:00~01:30)"
         Phase.WAITING_POSTURE -> "누우면 감지 시작"
         Phase.COUNTING -> "감지 중"
         Phase.PAUSED -> "일시정지"
