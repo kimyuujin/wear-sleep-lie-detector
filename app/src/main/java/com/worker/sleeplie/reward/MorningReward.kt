@@ -12,6 +12,7 @@ import com.worker.sleeplie.data.MonitorRepository
 import com.worker.sleeplie.data.MorningRewardStore
 import com.worker.sleeplie.data.RewardStore
 import com.worker.sleeplie.data.SettingsState
+import com.worker.sleeplie.schedule.NightAutoStart
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -180,7 +181,10 @@ class MorningBootReceiver : BroadcastReceiver() {
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_TIME_CHANGED,
-            -> MorningReward.sync(context)
+            -> {
+                MorningReward.sync(context)
+                NightAutoStart.sync(context)
+            }
         }
     }
 }

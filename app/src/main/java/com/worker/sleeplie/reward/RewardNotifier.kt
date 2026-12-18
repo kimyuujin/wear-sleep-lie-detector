@@ -22,6 +22,7 @@ import com.worker.sleeplie.data.RewardStore
 import com.worker.sleeplie.data.SettingsState
 import com.worker.sleeplie.data.WebhookOutbox
 import com.worker.sleeplie.detector.RewardEvent
+import com.worker.sleeplie.schedule.NightAutoStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,7 +36,7 @@ import java.net.URL
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
-/** Soft haptics that should not wake a sleeper. */
+/** Soft haptics that should not wake a sleeper, plus the evening-transition waveforms. */
 object Haptics {
     private const val SOFT_AMPLITUDE = 70
 
@@ -45,38 +46,50 @@ object Haptics {
     /** Session timeout: one short pulse. */
     fun softSingle(context: Context) = play(context, longArrayOf(0, 90), intArrayOf(0, SOFT_AMPLITUDE))
 
-    private fun play(context: Context, timings: LongArray, amplitudes: IntArray) {
+    /** Short cheerful confirmation when a transition check passed. */
+    fun confirmDismiss(context: Context) = play(context, longArrayOf(0, 50, 70, 90), intArrayOf(0, 110, 0, 140))
+
+    /**
+     * Plays an arbitrary waveform. [alarmUsage] tags it as an alarm vibration so the evening
+     * transition nudge is not dropped while the screen is off.
+     */
+    fun playWaveform(context: Context, timings: LongArray, amplitudes: IntArray, alarmUsage: Boolean = true) {
+        if (timings.isEmpty() || timings.size != amplitudes.size) return
         try {
-            val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            }
-            if (!vibrator.hasVibrator()) return
-            val effect = if (vibrator.hasAmplitudeControl()) {
+            val v = vibratorOf(context) ?: return
+            if (!v.hasVibrator()) return
+            val effect = if (v.hasAmplitudeControl()) {
                 VibrationEffect.createWaveform(timings, amplitudes, -1)
             } else {
                 VibrationEffect.createWaveform(timings, -1)
             }
-            // Without a usage, a vibration from a background receiver with the screen off may
-            // be dropped by the system; tag it as a notification vibration.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                vibrator.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_NOTIFICATION))
+                val usage = if (alarmUsage) VibrationAttributes.USAGE_ALARM else VibrationAttributes.USAGE_NOTIFICATION
+                v.vibrate(effect, VibrationAttributes.createForUsage(usage))
             } else {
                 @Suppress("DEPRECATION")
-                vibrator.vibrate(
+                v.vibrate(
                     effect,
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setUsage(if (alarmUsage) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_NOTIFICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                         .build(),
                 )
             }
         } catch (t: Throwable) {
-            Log.w("Haptics", "vibration failed", t)
+            Log.w("Haptics", "waveform failed", t)
         }
     }
+
+    private fun vibratorOf(context: Context): Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    }
+
+    private fun play(context: Context, timings: LongArray, amplitudes: IntArray) =
+        playWaveform(context, timings, amplitudes, alarmUsage = false)
 }
 
 /**
@@ -135,6 +148,11 @@ class RewardNotifier(
             } catch (t: Throwable) {
                 // The morning extra must never block the phone sync below.
                 Log.w(TAG, "morning reward arm failed", t)
+            }
+            try {
+                NightAutoStart.sync(appContext)
+            } catch (t: Throwable) {
+                Log.w(TAG, "night auto start sync failed", t)
             }
         }
         val json = draft.copy(totalKrw = result.ledger.totalKrw).toJson()

@@ -1,6 +1,7 @@
 package com.worker.sleeplie.service
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -41,7 +42,13 @@ import com.worker.sleeplie.detector.LieDownStateMachine
 import com.worker.sleeplie.detector.MotionWindow
 import com.worker.sleeplie.detector.NightKey
 import com.worker.sleeplie.detector.Phase
+import com.worker.sleeplie.detector.PostureClass
 import com.worker.sleeplie.detector.RewardEvent
+import com.worker.sleeplie.nudge.EveningNudgeConfig
+import com.worker.sleeplie.nudge.EveningNudgeStateMachine
+import com.worker.sleeplie.nudge.NudgeDismissReason
+import com.worker.sleeplie.nudge.NudgePhase
+import com.worker.sleeplie.nudge.NudgeUpdate
 import com.worker.sleeplie.reward.Haptics
 import com.worker.sleeplie.reward.RewardNotifier
 import com.worker.sleeplie.ui.StatusText
@@ -92,16 +99,25 @@ class LieDownMonitorService : Service(), SensorEventListener {
     /** Newest start id seen (main thread); the final stop uses it so no intent is orphaned. */
     @Volatile private var latestStartId = 0
 
+    /** True while the evening transition nudge is ACTIVE: blocks the stop button. */
+    @Volatile private var nudgeActive = false
+
     // Session state (sensorHandler thread only).
     private var machine: LieDownStateMachine? = null
     private var detector: LieDownDetector? = null
+    private var nudgeMachine: EveningNudgeStateMachine? = null
     private var motionWindow: MotionWindow? = null
     private var gravityTracker = GravityTracker()
     private var budget: SessionBudget? = null
     private var settings: SettingsState = SettingsState()
+    private var rewardedNightKey: String? = null
     private var hasGravitySensor = false
     private var wearMode = WearMode.SENSOR
     private var wornFromSensor: Boolean? = null
+    private var pendingStepDelta = 0L
+    private var lastNudgeEvalMs = 0L
+    private var lastNudgePosture: PostureClass? = null
+    private var lastNudgeMotion: Float? = null
     private var sessionStartMs = 0L
     private var lastTickMs = 0L
     private var lastEvalMs = 0L
@@ -129,14 +145,20 @@ class LieDownMonitorService : Service(), SensorEventListener {
         when (intent?.action) {
             ACTION_STOP -> handleStop(startId)
             ACTION_CONFIRM_READY -> handleConfirmReady(startId)
-            ACTION_START -> handleStart(startId, intent.getBooleanExtra(EXTRA_READY, false))
+            ACTION_START -> handleStart(
+                startId,
+                intent.getBooleanExtra(EXTRA_READY, false),
+                intent.getBooleanExtra(EXTRA_AUTO_START, false),
+            )
+            ACTION_NFC_TAG -> handleNfcTag(startId, intent.getStringExtra(EXTRA_NFC_TAG_ID) ?: "")
+            ACTION_TRIGGER_TEST_NUDGE -> handleTriggerTestNudge(startId)
             // Restarted without an intent (or unknown action) and no session: do not resume silently.
             else -> if (sessionGen == 0) stopSelfResult(startId)
         }
         return START_NOT_STICKY
     }
 
-    private fun handleStart(startId: Int, ready: Boolean) {
+    private fun handleStart(startId: Int, ready: Boolean, autoStarted: Boolean = false) {
         if (!startForegroundSafely(startId)) return
         val newGen = synchronized(stateLock) {
             if (sessionActive && !finishing) {
@@ -148,7 +170,7 @@ class LieDownMonitorService : Service(), SensorEventListener {
             }
         }
         if (newGen != null) {
-            sensorHandler.post { startSession(newGen, ready) }
+            sensorHandler.post { startSession(newGen, ready, autoStarted) }
         } else if (ready) {
             val gen = sessionGen
             sensorHandler.post { confirmReady(gen) }
@@ -156,6 +178,11 @@ class LieDownMonitorService : Service(), SensorEventListener {
     }
 
     private fun handleStop(startId: Int) {
+        if (nudgeActive) {
+            // The button alone cannot dismiss an active evening transition nudge.
+            MonitorRepository.setMessage("버튼 해제 불가: 30초 보행·NFC·15초 눕기로 해제")
+            return
+        }
         if (sessionGen == 0) {
             // Fresh service created just for this intent: nothing to stop.
             stopSelfResult(startId)
@@ -166,6 +193,40 @@ class LieDownMonitorService : Service(), SensorEventListener {
         val gen = sessionGen
         if (claimFinish(gen)) sensorHandler.post { teardown(gen, "중지됨", timedOut = false) }
         // Otherwise an ending (e.g. the reward sync) is already in flight; its endService stops us.
+    }
+
+    private fun handleNfcTag(startId: Int, tagId: String) {
+        if (sessionGen == 0) {
+            stopSelfResult(startId)
+            return
+        }
+        if (finishing) return
+        val gen = sessionGen
+        sensorHandler.post { onNfcTag(gen, tagId) }
+    }
+
+    private fun handleTriggerTestNudge(startId: Int) {
+        if (sessionActive && !finishing && sessionGen != 0) {
+            val gen = sessionGen
+            sensorHandler.post { triggerTestNudgeNow(gen) }
+            return
+        }
+        if (!startForegroundSafely(startId)) return
+        val newGen = synchronized(stateLock) {
+            if (sessionActive && !finishing) {
+                null
+            } else {
+                finishing = false
+                sessionActive = false
+                ++sessionGen
+            }
+        }
+        if (newGen != null) {
+            sensorHandler.post {
+                startSession(newGen, ready = false, autoStarted = false)
+                if (newGen == sessionGen && sessionActive && !finishing) triggerTestNudgeNow(newGen)
+            }
+        }
     }
 
     private fun handleConfirmReady(startId: Int) {
@@ -187,12 +248,13 @@ class LieDownMonitorService : Service(), SensorEventListener {
             finishing = true
             sessionActive = false
         }
+        nudgeActive = false
         sensorHandler.removeCallbacksAndMessages(null)
         sensorManager.unregisterListener(this)
         releaseWakeLock()
         sensorThread.quitSafely()
         serviceScope.cancel()
-        MonitorRepository.update { it.copy(running = false) }
+        MonitorRepository.update { it.copy(running = false, nudge = null) }
         super.onDestroy()
     }
 
@@ -208,15 +270,16 @@ class LieDownMonitorService : Service(), SensorEventListener {
 
     // ---- session -------------------------------------------------------------------------
 
-    private fun startSession(gen: Int, ready: Boolean) {
+    private fun startSession(gen: Int, ready: Boolean, autoStarted: Boolean = false) {
         if (gen != sessionGen || finishing) return
         // A previous session may still hold registrations: start clean.
         sensorManager.unregisterListener(this)
         sensorHandler.removeCallbacksAndMessages(TICK_TOKEN)
         settings = AppSettings(this).load()
         val ledger = RewardStore(this).load()
+        rewardedNightKey = ledger.lastRewardNightKey
         MonitorRepository.publishLedger(ledger)
-        MonitorRepository.update { it.copy(rewardCommit = null, message = null, morningBanner = null) }
+        MonitorRepository.update { it.copy(rewardCommit = null, message = null, morningBanner = null, nudge = null) }
         RewardNotifier.retryPendingAsync(this)
 
         if (!settings.testMode && ledger.lastRewardNightKey == NightKey.of(LocalDateTime.now())) {
@@ -235,13 +298,29 @@ class LieDownMonitorService : Service(), SensorEventListener {
         )
         machine = LieDownStateMachine(config, ledger.lastRewardNightKey).also { it.arm(ready) }
         detector = LieDownDetector(config)
+        val nudgeConfig = EveningNudgeConfig.forSettings(
+            enabled = settings.eveningNudgeEnabled,
+            registeredNfcTagIds = settings.registeredNfcTagIds,
+            testMode = settings.testMode,
+        )
+        nudgeMachine = EveningNudgeStateMachine(nudgeConfig, ledger.lastRewardNightKey)
+        nudgeActive = false
         motionWindow = MotionWindow(config.motionWindowMillis, config.minMotionSamples)
         gravityTracker = GravityTracker(STALL_MS, LPF)
+        val activeLimitMs = when {
+            settings.testMode -> TEST_SESSION_MS
+            autoStarted || settings.eveningNudgeEnabled -> EVENING_SESSION_MS
+            else -> ACTIVE_SESSION_MS
+        }
         budget = SessionBudget(
-            activeLimitMs = if (settings.testMode) TEST_SESSION_MS else ACTIVE_SESSION_MS,
+            activeLimitMs = activeLimitMs,
             hardCapMs = HARD_CAP_MS,
         )
         wornFromSensor = null
+        pendingStepDelta = 0L
+        lastNudgeEvalMs = 0L
+        lastNudgePosture = null
+        lastNudgeMotion = null
         val now = SystemClock.elapsedRealtime()
         sessionStartMs = now
         lastTickMs = now
@@ -287,7 +366,22 @@ class LieDownMonitorService : Service(), SensorEventListener {
             register(offBody) -> WearMode.SENSOR
             else -> return "착용 센서 등록 실패: 감지 종료"
         }
+        registerStepDetectorIfAllowed()
         return null
+    }
+
+    /** Hardware steps are an optional accelerator; no sensor or no permission still uses accel. */
+    @SuppressLint("MissingPermission")
+    private fun registerStepDetectorIfAllowed() {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) return
+        val step = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) ?: return
+        try {
+            if (!register(step)) Log.w(TAG, "step detector registration failed")
+        } catch (t: Throwable) {
+            Log.w(TAG, "step detector skipped", t)
+        }
     }
 
     private fun register(sensor: Sensor): Boolean =
@@ -327,6 +421,11 @@ class LieDownMonitorService : Service(), SensorEventListener {
                 wornFromSensor = event.values[0] != 0f
                 evaluate(gen, now)
             }
+            Sensor.TYPE_STEP_DETECTOR -> {
+                val steps = event.values.firstOrNull()?.toLong() ?: 0L
+                pendingStepDelta += steps.coerceAtLeast(1L)
+                evaluate(gen, now)
+            }
         }
     }
 
@@ -347,15 +446,94 @@ class LieDownMonitorService : Service(), SensorEventListener {
         val axis = g?.let(d::axisGravity)
         val motion = motionWindow?.level(now)
         val worn = currentWorn()
-        val update = m.evaluate(now, LocalDateTime.now(), d.classify(worn, axis, motion))
+        val posture = d.classify(worn, axis, motion)
+        val wall = LocalDateTime.now()
+        val update = m.evaluate(now, wall, posture)
         lastEvalMs = now
 
         val reward = update.reward
         if (reward != null) {
             onReward(gen, reward)
         } else {
+            evaluateNudge(gen, now, wall, posture, motion)
             publish(now, g, motion, worn, force = false)
         }
+    }
+
+    private fun evaluateNudge(
+        gen: Int,
+        now: Long,
+        wall: LocalDateTime,
+        posture: PostureClass,
+        motion: Float?,
+        stepDeltaOverride: Long? = null,
+    ) {
+        if (gen != sessionGen || finishing) return
+        val nm = nudgeMachine ?: return
+        val steps = stepDeltaOverride ?: pendingStepDelta.also { pendingStepDelta = 0L }
+        val nightKey = NightKey.of(wall)
+        val achieved = !settings.testMode && rewardedNightKey == nightKey
+        val update = nm.evaluate(
+            nowMs = now,
+            wallTime = wall,
+            posture = posture,
+            motionLevel = motion,
+            stepDelta = steps,
+            achievedTonight = achieved,
+        )
+        lastNudgeEvalMs = now
+        lastNudgePosture = posture
+        lastNudgeMotion = motion
+        applyNudgeUpdate(now, nm, update)
+    }
+
+    private fun applyNudgeUpdate(now: Long, nm: EveningNudgeStateMachine, update: NudgeUpdate) {
+        nudgeActive = update.snapshot.phase == NudgePhase.ACTIVE
+        val waveform = update.emitWaveform
+        if (waveform != null) {
+            Haptics.playWaveform(this, waveform.timings, waveform.amplitudes, alarmUsage = true)
+            nm.onHapticFired(now, waveform.durationMs)
+        }
+        update.dismissedReason?.let { reason ->
+            when (reason) {
+                NudgeDismissReason.WALKING_30S -> {
+                    Haptics.confirmDismiss(this)
+                    MonitorRepository.setMessage("보행 30초 확인: 전환 해제")
+                }
+                NudgeDismissReason.LYING_DOWN -> {
+                    Haptics.confirmDismiss(this)
+                    MonitorRepository.setMessage("수평 누움 확인: 전환 해제")
+                }
+                NudgeDismissReason.NFC_TAG -> {
+                    Haptics.confirmDismiss(this)
+                    MonitorRepository.setMessage("NFC 태그 확인: 전환 해제")
+                }
+                NudgeDismissReason.ACHIEVED_TONIGHT ->
+                    MonitorRepository.setMessage("오늘 밤 달성: 전환 해제")
+                NudgeDismissReason.MAX_DURATION_TIMEOUT ->
+                    MonitorRepository.setMessage("전환 검증 시간 초과: 해제")
+            }
+        }
+        val snap = nm.snapshot()
+        MonitorRepository.update { it.copy(nudge = snap) }
+        machine?.snapshot()?.let { pendingNotificationText = StatusText.notificationLine(it, snap) }
+        flushNotification(now)
+    }
+
+    private fun onNfcTag(gen: Int, tagId: String) {
+        if (gen != sessionGen || finishing) return
+        val nm = nudgeMachine ?: return
+        val now = SystemClock.elapsedRealtime()
+        val update = nm.onNfcTag(now, tagId)
+        applyNudgeUpdate(now, nm, update)
+    }
+
+    private fun triggerTestNudgeNow(gen: Int) {
+        if (gen != sessionGen || finishing) return
+        val nm = nudgeMachine ?: return
+        val now = SystemClock.elapsedRealtime()
+        val update = nm.triggerManualTest(now, LocalDateTime.now())
+        applyNudgeUpdate(now, nm, update)
     }
 
     // ---- watchdog ------------------------------------------------------------------------
@@ -369,7 +547,8 @@ class LieDownMonitorService : Service(), SensorEventListener {
         if (gen != sessionGen || finishing || !sessionActive) return
         val now = SystemClock.elapsedRealtime()
         val lastSample = gravityTracker.lastSampleMs ?: sessionStartMs
-        if (now - lastSample >= STALL_MS) {
+        val stalled = now - lastSample >= STALL_MS
+        if (stalled) {
             // Both motion sensors silent: anchor the interruption at the last real sample so the
             // 60 s reset is not pushed back by watchdog evaluations at "now".
             onSilence(gen, now, lastSample)
@@ -377,6 +556,12 @@ class LieDownMonitorService : Service(), SensorEventListener {
             evaluate(gen, now)
         }
         if (finishing) return
+        if (lastNudgeEvalMs != now) {
+            val posture = if (stalled) PostureClass.NO_DATA else lastNudgePosture ?: PostureClass.NO_DATA
+            val motion = if (stalled) null else lastNudgeMotion
+            evaluateNudge(gen, now, LocalDateTime.now(), posture, motion)
+            if (finishing) return
+        }
 
         val m = machine ?: return
         val phase = m.phase
@@ -399,8 +584,10 @@ class LieDownMonitorService : Service(), SensorEventListener {
     private fun onSilence(gen: Int, now: Long, lastSampleMs: Long) {
         if (gen != sessionGen || finishing) return
         val m = machine ?: return
-        m.onSensorSilence(now, LocalDateTime.now(), lastSampleMs)
+        val wall = LocalDateTime.now()
+        m.onSensorSilence(now, wall, lastSampleMs)
         lastEvalMs = now
+        evaluateNudge(gen, now, wall, PostureClass.NO_DATA, null)
         publish(now, null, null, currentWorn(), force = false)
     }
 
@@ -408,12 +595,18 @@ class LieDownMonitorService : Service(), SensorEventListener {
 
     private fun onReward(gen: Int, event: RewardEvent) {
         if (!claimFinish(gen)) return
+        nudgeActive = false
         sessionActive = false
         sensorManager.unregisterListener(this)
         sensorHandler.removeCallbacksAndMessages(TICK_TOKEN)
         // Hide the stop chip right away; the ACHIEVED snapshot stays until the next session.
         MonitorRepository.update {
-            it.copy(running = false, snapshot = machine?.snapshot(), rewardCommit = RewardCommit.PENDING)
+            it.copy(
+                running = false,
+                snapshot = machine?.snapshot(),
+                rewardCommit = RewardCommit.PENDING,
+                nudge = null,
+            )
         }
         // Ledger commit and sync run in the process scope, so they survive the service stop.
         val notifier = RewardNotifier(this, RewardStore(this), ProcessScope)
@@ -444,11 +637,14 @@ class LieDownMonitorService : Service(), SensorEventListener {
     /** Sensor thread, after this generation's ending was claimed. */
     private fun teardown(gen: Int, reason: String, timedOut: Boolean) {
         if (gen != sessionGen) return
+        nudgeActive = false
         sessionActive = false
         sensorManager.unregisterListener(this)
         sensorHandler.removeCallbacksAndMessages(TICK_TOKEN)
         machine?.disarm()
-        MonitorRepository.update { it.copy(running = false, snapshot = machine?.snapshot(), message = reason) }
+        MonitorRepository.update {
+            it.copy(running = false, snapshot = machine?.snapshot(), message = reason, nudge = null)
+        }
         if (timedOut) {
             Haptics.softSingle(this)
             postEndNotification(reason)
@@ -476,6 +672,7 @@ class LieDownMonitorService : Service(), SensorEventListener {
         lastPublishMs = now
         lastPublishedSecond = snap.elapsedSeconds
         lastPublishedPhase = snap.phase
+        val nudgeSnap = nudgeMachine?.snapshot()
         MonitorRepository.update {
             it.copy(
                 running = true,
@@ -484,9 +681,10 @@ class LieDownMonitorService : Service(), SensorEventListener {
                     g?.get(0), g?.get(1), g?.get(2), motion, worn, wearMode,
                     hasGravitySensor = hasGravitySensor && gravityTracker.gravitySensorFresh(now),
                 ),
+                nudge = nudgeSnap,
             )
         }
-        pendingNotificationText = StatusText.notificationLine(snap)
+        pendingNotificationText = StatusText.notificationLine(snap, nudgeSnap)
         flushNotification(now)
     }
 
@@ -592,7 +790,11 @@ class LieDownMonitorService : Service(), SensorEventListener {
         const val ACTION_START = "com.worker.sleeplie.action.START"
         const val ACTION_STOP = "com.worker.sleeplie.action.STOP"
         const val ACTION_CONFIRM_READY = "com.worker.sleeplie.action.CONFIRM_READY"
+        const val ACTION_NFC_TAG = "com.worker.sleeplie.action.NFC_TAG"
+        const val ACTION_TRIGGER_TEST_NUDGE = "com.worker.sleeplie.action.TRIGGER_TEST_NUDGE"
         const val EXTRA_READY = "ready"
+        const val EXTRA_AUTO_START = "auto_start"
+        const val EXTRA_NFC_TAG_ID = "nfc_tag_id"
 
         private const val CHANNEL_ID = "lie_monitor"
         private const val NOTIFICATION_ID = 42
@@ -607,14 +809,16 @@ class LieDownMonitorService : Service(), SensorEventListener {
         private const val WAKE_LOCK_TIMEOUT_MS = 15 * 60 * 1000L
         private const val WAKE_LOCK_REFRESH_MS = 10 * 60 * 1000L
         private const val ACTIVE_SESSION_MS = 45 * 60 * 1000L
+        const val EVENING_SESSION_MS = 150 * 60 * 1000L
         private const val TEST_SESSION_MS = 5 * 60 * 1000L
         private const val HARD_CAP_MS = 3 * 60 * 60 * 1000L
         private const val SYNC_WAIT_MS = 12_000L
 
-        fun start(context: Context, ready: Boolean) {
+        fun start(context: Context, ready: Boolean, autoStarted: Boolean = false) {
             val i = Intent(context, LieDownMonitorService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_READY, ready)
+                .putExtra(EXTRA_AUTO_START, autoStarted)
             ContextCompat.startForegroundService(context, i)
         }
 
@@ -626,6 +830,19 @@ class LieDownMonitorService : Service(), SensorEventListener {
             context.startService(
                 Intent(context, LieDownMonitorService::class.java).setAction(ACTION_CONFIRM_READY)
             )
+        }
+
+        fun onNfcTag(context: Context, tagId: String) {
+            context.startService(
+                Intent(context, LieDownMonitorService::class.java)
+                    .setAction(ACTION_NFC_TAG)
+                    .putExtra(EXTRA_NFC_TAG_ID, tagId)
+            )
+        }
+
+        fun triggerTestNudge(context: Context) {
+            val i = Intent(context, LieDownMonitorService::class.java).setAction(ACTION_TRIGGER_TEST_NUDGE)
+            ContextCompat.startForegroundService(context, i)
         }
     }
 }

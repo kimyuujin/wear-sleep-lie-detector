@@ -28,7 +28,10 @@ import com.worker.sleeplie.data.SettingsState
 import com.worker.sleeplie.data.WearMode
 import com.worker.sleeplie.detector.NightKey
 import com.worker.sleeplie.detector.Phase
+import com.worker.sleeplie.nudge.NudgePhase
+import com.worker.sleeplie.nudge.NudgeSnapshot
 import com.worker.sleeplie.reward.MorningRewardLogic
+import com.worker.sleeplie.schedule.NightAutoStartLogic
 import java.time.LocalDateTime
 
 @Composable
@@ -44,10 +47,16 @@ fun MainScreen(
     onCelebrationDone: (Long) -> Unit = {},
     onOpenRewardVibration: () -> Unit = {},
     onPreviewMorning: () -> Unit = {},
+    nfcRegistering: Boolean = false,
+    onNfcRegisterToggle: () -> Unit = {},
+    onClearNfcTags: () -> Unit = {},
+    onTestNudge: () -> Unit = {},
 ) {
     val listState = rememberScalingLazyListState()
     val nightKey = NightKey.of(LocalDateTime.now())
     val achievedTonight = ledger.lastRewardNightKey == nightKey
+    val nudge = state.nudge
+    val nudgeActive = nudge?.phase == NudgePhase.ACTIVE
     val status = StatusText.statusLine(
         state.snapshot, state.running, achievedTonight, settings.rewardAmountKrw, nightKey, state.rewardCommit,
     )
@@ -67,6 +76,35 @@ fun MainScreen(
                             textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                         )
+                    }
+                }
+                if (nudgeActive && nudge != null) {
+                    item {
+                        Text(
+                            "취침 전환 검증 ${nudge.checkpointLabel ?: ""} · 단계 ${nudge.tier}/4",
+                            style = MaterialTheme.typography.caption1,
+                            color = MaterialTheme.colors.secondary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        )
+                    }
+                    item {
+                        Text(
+                            nudgeProgressLine(nudge),
+                            style = MaterialTheme.typography.caption3,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                        )
+                    }
+                    if (nudge.offBodyPaused) {
+                        item {
+                            Text(
+                                "미착용: 진동·검증 일시정지",
+                                style = MaterialTheme.typography.caption3,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp),
+                            )
+                        }
                     }
                 }
                 item {
@@ -99,8 +137,16 @@ fun MainScreen(
                     if (state.running) {
                         Chip(
                             onClick = onStop,
-                            label = { Text("감지 중지") },
+                            label = {
+                                Text(if (nudgeActive) "전환 검증 중 (버튼 해제 불가)" else "감지 중지")
+                            },
+                            secondaryLabel = if (nudgeActive) {
+                                { Text("30초 보행·NFC·15초 눕기로 해제") }
+                            } else {
+                                null
+                            },
                             colors = ChipDefaults.secondaryChipColors(),
+                            enabled = !nudgeActive,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     } else {
@@ -142,6 +188,48 @@ fun MainScreen(
                     SettingToggle("시간대 무시(수동)", settings.ignoreActiveWindow, enabled = !state.running) {
                         onSettingsChange(settings.copy(ignoreActiveWindow = it))
                     }
+                }
+                item {
+                    val t = NightAutoStartLogic.alarmTime(settings.autoStartMinuteOfDay)
+                    SettingToggle("%02d:%02d 자동 시작".format(t.hour, t.minute), settings.autoStartEnabled, enabled = true) {
+                        onSettingsChange(settings.copy(autoStartEnabled = it))
+                    }
+                }
+                item {
+                    SettingToggle("저녁 전환 햅틱 (23:00·23:45)", settings.eveningNudgeEnabled, enabled = true) {
+                        onSettingsChange(settings.copy(eveningNudgeEnabled = it))
+                    }
+                }
+                item {
+                    Chip(
+                        onClick = onNfcRegisterToggle,
+                        label = { Text("NFC 태그 등록 (${settings.registeredNfcTagIds.size}개)") },
+                        secondaryLabel = {
+                            Text(if (nfcRegistering) "워치를 태그에 대세요 (누르면 취소)" else "누르면 등록 대기")
+                        },
+                        colors = if (nfcRegistering) ChipDefaults.primaryChipColors() else ChipDefaults.secondaryChipColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (settings.registeredNfcTagIds.isNotEmpty()) {
+                    item {
+                        Chip(
+                            onClick = onClearNfcTags,
+                            label = { Text("NFC 태그 초기화") },
+                            secondaryLabel = { Text("임의 태그로 해제 허용") },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                item {
+                    Chip(
+                        onClick = onTestNudge,
+                        label = { Text("전환 햅틱 테스트") },
+                        secondaryLabel = { Text("1단계 진동으로 검증 해제 체험") },
+                        colors = ChipDefaults.secondaryChipColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
                 item {
                     val t = MorningRewardLogic.alarmTime(settings.morningMinuteOfDay)
@@ -205,6 +293,9 @@ fun MainScreen(
                 state.morningStatus?.let { s ->
                     item { Text(s, style = MaterialTheme.typography.caption3, textAlign = TextAlign.Center) }
                 }
+                state.autoStartStatus?.let { s ->
+                    item { Text(s, style = MaterialTheme.typography.caption3, textAlign = TextAlign.Center) }
+                }
             }
             CelebrationLayer(celebration, onCelebrationDone)
         }
@@ -234,6 +325,12 @@ private fun SettingToggle(label: String, checked: Boolean, enabled: Boolean, onC
         enabled = enabled,
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+private fun nudgeProgressLine(n: NudgeSnapshot): String {
+    val walk = "${n.walkElapsedMs / 1000}/${n.walkTargetMs / 1000}초"
+    val lie = "${n.lieElapsedMs / 1000}/${n.lieTargetMs / 1000}초"
+    return "보행 $walk · 누움 $lie · NFC 스캔"
 }
 
 /**

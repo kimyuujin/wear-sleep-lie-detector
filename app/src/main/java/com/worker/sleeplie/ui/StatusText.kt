@@ -4,6 +4,8 @@ import com.worker.sleeplie.data.RewardCommit
 import com.worker.sleeplie.detector.DetectorSnapshot
 import com.worker.sleeplie.detector.Phase
 import com.worker.sleeplie.detector.PostureClass
+import com.worker.sleeplie.nudge.NudgePhase
+import com.worker.sleeplie.nudge.NudgeSnapshot
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -55,13 +57,18 @@ object StatusText {
     }
 
     /** Coarse text for the ongoing notification, so it changes rarely (no per-second notify). */
-    fun notificationLine(snapshot: DetectorSnapshot): String = when (snapshot.phase) {
-        Phase.COUNTING ->
-            if (snapshot.targetSeconds >= 60) "감지 중 ${snapshot.elapsedSeconds / 60}/${snapshot.targetSeconds / 60}분"
-            else "감지 중 (테스트)"
-        Phase.PAUSED -> "일시정지"
-        Phase.ACHIEVED -> if (snapshot.testMode) TEST_SUCCESS else "오늘 성공!"
-        else -> phaseLabel(snapshot.phase)
+    fun notificationLine(snapshot: DetectorSnapshot, nudge: NudgeSnapshot? = null): String {
+        if (nudge?.phase == NudgePhase.ACTIVE) {
+            return "취침 전환 검증 중 (단계 ${nudge.tier}/4)"
+        }
+        return when (snapshot.phase) {
+            Phase.COUNTING ->
+                if (snapshot.targetSeconds >= 60) "감지 중 ${snapshot.elapsedSeconds / 60}/${snapshot.targetSeconds / 60}분"
+                else "감지 중 (테스트)"
+            Phase.PAUSED -> "일시정지"
+            Phase.ACHIEVED -> if (snapshot.testMode) TEST_SUCCESS else "오늘 성공!"
+            else -> phaseLabel(snapshot.phase)
+        }
     }
 
     /**

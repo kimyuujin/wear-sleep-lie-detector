@@ -5,8 +5,10 @@ import android.content.Context
 import android.os.SystemClock
 import com.worker.sleeplie.detector.DetectorSnapshot
 import com.worker.sleeplie.detector.RewardEvent
+import com.worker.sleeplie.nudge.NudgeSnapshot
 import com.worker.sleeplie.reward.MorningRewardLogic
 import com.worker.sleeplie.reward.MorningState
+import com.worker.sleeplie.schedule.NightAutoStartLogic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +30,13 @@ data class SettingsState(
     val morningSoundEnabled: Boolean = true,
     /** Soft piano cadence on the night achievement; off by default so it never wakes anyone. */
     val bedtimeSoundEnabled: Boolean = false,
+    /** 23:00 nightly automatic monitor start via AlarmManager. */
+    val autoStartEnabled: Boolean = true,
+    val autoStartMinuteOfDay: Int = NightAutoStartLogic.DEFAULT_MINUTE_OF_DAY,
+    /** Escalating evening transition haptic checkpoints at 23:00 and 23:45. */
+    val eveningNudgeEnabled: Boolean = true,
+    /** Registered NFC tag UIDs (normalized uppercase hex); empty accepts any tag. */
+    val registeredNfcTagIds: Set<String> = emptySet(),
 ) {
     companion object {
         const val DEFAULT_REWARD_KRW = 3000
@@ -82,6 +91,10 @@ data class MonitorUiState(
     val morningBanner: String? = null,
     /** Morning alarm schedule / delivery line for the debug area. */
     val morningStatus: String? = null,
+    /** Evening transition nudge snapshot while active (or its last dismissal). */
+    val nudge: NudgeSnapshot? = null,
+    /** Nightly auto-start schedule line for the debug area. */
+    val autoStartStatus: String? = null,
 )
 
 /** Process-wide state shared between the service and the activity. */
@@ -125,6 +138,8 @@ object MonitorRepository {
 
     fun setMorningStatus(status: String?) = _state.update { it.copy(morningStatus = status) }
 
+    fun setAutoStartStatus(status: String?) = _state.update { it.copy(autoStartStatus = status) }
+
     /** The banner belongs to the moment of the replay: cleared when the screen goes away. */
     fun clearMorningBanner() = _state.update { if (it.morningBanner == null) it else it.copy(morningBanner = null) }
 
@@ -159,6 +174,10 @@ class AppSettings(context: Context) {
         morningMinuteOfDay = prefs.getInt(K_MORNING_MINUTE, MorningRewardLogic.DEFAULT_MINUTE_OF_DAY),
         morningSoundEnabled = prefs.getBoolean(K_MORNING_SOUND, true),
         bedtimeSoundEnabled = prefs.getBoolean(K_BEDTIME_SOUND, false),
+        autoStartEnabled = prefs.getBoolean(K_AUTO_START, true),
+        autoStartMinuteOfDay = prefs.getInt(K_AUTO_START_MINUTE, NightAutoStartLogic.DEFAULT_MINUTE_OF_DAY),
+        eveningNudgeEnabled = prefs.getBoolean(K_EVENING_NUDGE, true),
+        registeredNfcTagIds = prefs.getStringSet(K_NFC_TAGS, null)?.toSet() ?: emptySet(),
     )
 
     fun save(s: SettingsState) {
@@ -172,6 +191,10 @@ class AppSettings(context: Context) {
             .putInt(K_MORNING_MINUTE, s.morningMinuteOfDay)
             .putBoolean(K_MORNING_SOUND, s.morningSoundEnabled)
             .putBoolean(K_BEDTIME_SOUND, s.bedtimeSoundEnabled)
+            .putBoolean(K_AUTO_START, s.autoStartEnabled)
+            .putInt(K_AUTO_START_MINUTE, s.autoStartMinuteOfDay)
+            .putBoolean(K_EVENING_NUDGE, s.eveningNudgeEnabled)
+            .putStringSet(K_NFC_TAGS, s.registeredNfcTagIds.toSet())
             .apply()
     }
 
@@ -185,6 +208,10 @@ class AppSettings(context: Context) {
         const val K_MORNING_MINUTE = "morning_reward_minute"
         const val K_MORNING_SOUND = "morning_sound_enabled"
         const val K_BEDTIME_SOUND = "bedtime_sound_enabled"
+        const val K_AUTO_START = "auto_start_enabled"
+        const val K_AUTO_START_MINUTE = "auto_start_minute"
+        const val K_EVENING_NUDGE = "evening_nudge_enabled"
+        const val K_NFC_TAGS = "registered_nfc_tags"
     }
 }
 

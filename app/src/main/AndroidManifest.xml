@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-feature android:name="android.hardware.type.watch" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- API 34+: health FGS type. Prerequisite satisfied by HIGH_SAMPLING_RATE_SENSORS
@@ -16,6 +17,12 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Re-arms a pending morning reward alarm after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 23:00 exact alarm (setAlarmClock on Android 12+, inexact fallback otherwise). -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- NFC tag verification for dismissing the evening transition nudge. -->
+    <uses-permission android:name="android.permission.NFC" />
+    <!-- Hardware step detector assist; accelerometer walking still works if denied. -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
 
     <application
         android:allowBackup="false"
@@ -52,6 +59,11 @@
         <!-- Target of our own explicit alarm PendingIntent only. -->
         <receiver
             android:name=".reward.MorningAlarmReceiver"
+            android:exported="false" />
+
+        <!-- Target of our own explicit nightly auto-start alarm PendingIntent only. -->
+        <receiver
+            android:name=".schedule.NightAutoStartAlarmReceiver"
             android:exported="false" />
 
         <!-- BOOT_COMPLETED / MY_PACKAGE_REPLACED / TIMEZONE_CHANGED / TIME_SET are protected

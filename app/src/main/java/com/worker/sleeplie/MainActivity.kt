@@ -1,10 +1,14 @@
 package com.worker.sleeplie
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,8 +29,10 @@ import com.worker.sleeplie.reward.RewardAlerts
 import com.worker.sleeplie.reward.RewardNotifier
 import com.worker.sleeplie.reward.RewardSound
 import com.worker.sleeplie.reward.RewardSoundPlayer
+import com.worker.sleeplie.schedule.NightAutoStart
 import com.worker.sleeplie.service.LieDownMonitorService
 import com.worker.sleeplie.ui.MainScreen
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
@@ -35,6 +41,9 @@ class MainActivity : ComponentActivity() {
 
     /** True while a start waits for the permission dialog; survives recreation. */
     private var pendingStart = false
+
+    /** True while the next NFC tag should be stored as a registered dismiss tag. */
+    private var nfcRegistering by mutableStateOf(false)
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -53,8 +62,10 @@ class MainActivity : ComponentActivity() {
         RewardNotifier.retryPendingAsync(this)
         // Channels must exist before the settings chip can open one.
         RewardAlerts.ensureChannels(this)
-        // Re-arm a pending morning alarm (force stop and some updates drop alarms).
+        // Re-arm pending morning and nightly auto-start alarms (force stop/updates drop alarms).
         MorningReward.sync(this)
+        NightAutoStart.sync(this)
+        if (consumeAutoStart(intent) && !MonitorRepository.state.value.running) startMonitoring()
 
         setContent {
             val state by MonitorRepository.state.collectAsStateWithLifecycle()
@@ -85,6 +96,13 @@ class MainActivity : ComponentActivity() {
                         playMorningSound()
                     }
                 },
+                nfcRegistering = nfcRegistering,
+                onNfcRegisterToggle = ::toggleNfcRegistering,
+                onClearNfcTags = {
+                    updateSettings(settings.copy(registeredNfcTagIds = emptySet()))
+                    MonitorRepository.setMessage("NFC 태그 초기화")
+                },
+                onTestNudge = { LieDownMonitorService.triggerTestNudge(this) },
             )
         }
     }
@@ -95,6 +113,7 @@ class MainActivity : ComponentActivity() {
      */
     override fun onResume() {
         super.onResume()
+        enableNfcDispatch()
         val i = intent
         // Reopened from recents: the original intent comes back with its extras; a past tap
         // must not count as a new one.
@@ -111,6 +130,15 @@ class MainActivity : ComponentActivity() {
         MorningReward.claimCelebration(this, tapped)?.let { banner ->
             MonitorRepository.celebrateMorning(banner)
             playMorningSound()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try {
+            nfcAdapter()?.disableForegroundDispatch(this)
+        } catch (t: Exception) {
+            Log.w(TAG, "NFC foreground dispatch disable failed", t)
         }
     }
 
@@ -134,6 +162,64 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         applyIntentExtras(intent)
+        if (consumeAutoStart(intent) && !MonitorRepository.state.value.running) startMonitoring()
+        handleNfcIntent(intent)
+    }
+
+    private fun consumeAutoStart(intent: Intent?): Boolean {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) != true) return false
+        intent.removeExtra(EXTRA_AUTO_START)
+        return true
+    }
+
+    @Suppress("DEPRECATION")
+    private fun nfcAdapter(): NfcAdapter? = NfcAdapter.getDefaultAdapter(this)
+
+    @SuppressLint("UnspecifiedImmutableFlag")
+    private fun enableNfcDispatch() {
+        val adapter = nfcAdapter() ?: return
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or (
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+        )
+        val pi = PendingIntent.getActivity(
+            this, REQ_NFC_DISPATCH,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            flags,
+        )
+        try {
+            adapter.enableForegroundDispatch(this, pi, null, null)
+        } catch (t: Exception) {
+            Log.w(TAG, "NFC foreground dispatch failed", t)
+        }
+    }
+
+    private fun handleNfcIntent(intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != NfcAdapter.ACTION_TAG_DISCOVERED &&
+            action != NfcAdapter.ACTION_NDEF_DISCOVERED &&
+            action != NfcAdapter.ACTION_TECH_DISCOVERED
+        ) {
+            return
+        }
+        val id = intent.getByteArrayExtra(NfcAdapter.EXTRA_ID) ?: return
+        if (id.isEmpty()) return
+        val tagId = id.joinToString("") { byte ->
+            java.lang.String.format(Locale.ROOT, "%02X", byte.toInt() and 0xFF)
+        }
+        if (nfcRegistering) {
+            nfcRegistering = false
+            updateSettings(settings.copy(registeredNfcTagIds = settings.registeredNfcTagIds + tagId))
+            MonitorRepository.setMessage("NFC 태그 등록됨: $tagId")
+        } else {
+            LieDownMonitorService.onNfcTag(this, tagId)
+        }
+    }
+
+    private fun toggleNfcRegistering() {
+        nfcRegistering = !nfcRegistering
+        MonitorRepository.setMessage(
+            if (nfcRegistering) "NFC 태그를 워치 뒷면에 대세요" else "NFC 태그 등록 대기 취소"
+        )
     }
 
     /**
@@ -155,10 +241,13 @@ class MainActivity : ComponentActivity() {
     private fun updateSettings(next: SettingsState) {
         val morningChanged = next.morningRewardEnabled != settings.morningRewardEnabled ||
             next.morningMinuteOfDay != settings.morningMinuteOfDay
+        val autoStartChanged = next.autoStartEnabled != settings.autoStartEnabled ||
+            next.autoStartMinuteOfDay != settings.autoStartMinuteOfDay
         settings = next
         appSettings.save(next)
         // sync() reads the saved settings (SharedPreferences memory is updated synchronously).
         if (morningChanged) MorningReward.sync(this)
+        if (autoStartChanged) NightAutoStart.sync(this)
     }
 
     /**
@@ -177,16 +266,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** BODY_SENSORS: off-body detection on Samsung and the health FGS prerequisite. */
+    /**
+     * BODY_SENSORS: off-body detection on Samsung and the health FGS prerequisite.
+     * ACTIVITY_RECOGNITION enables the optional hardware step detector; denying it is not fatal
+     * because the accelerometer walking check still works.
+     */
     private fun requiredPermissions(): List<String> = buildList {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
         add(Manifest.permission.BODY_SENSORS)
+        add(Manifest.permission.ACTIVITY_RECOGNITION)
     }
 
     companion object {
+        private const val TAG = "MainActivity"
+        private const val REQ_NFC_DISPATCH = 33
         const val EXTRA_WEBHOOK_URL = "webhook_url"
         const val EXTRA_MORNING_NIGHT_KEY = "morning_night_key"
         const val EXTRA_MORNING_PREVIEW = "morning_preview"
+        const val EXTRA_AUTO_START = "auto_start"
         private const val STATE_PENDING_START = "pending_start"
     }
 }
